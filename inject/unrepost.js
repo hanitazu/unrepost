@@ -49,8 +49,15 @@
     let cursor = 0;
     for (let page = 0; page < 20000; page++) {   // TikTok liefert nur ~8 pro Seite
       if (stopFlag) break;
-      const r = await getJson(CFG.listUrl(me.secUid, cursor));
-      if (!r.json) throw new Error(`Liste: leere Antwort (HTTP ${r.status})`);
+      let r = await getJson(CFG.listUrl(me.secUid, cursor));
+      // Nach einigen hundert Seiten antwortet TikTok leer (Rate-Limit) -> warten und erneut versuchen
+      for (let retry = 0; !r.json && retry < CFG.maxRetries && !stopFlag; retry++) {
+        log(`Liste: leere Antwort (HTTP ${r.status}) - Rate-Limit, warte ${CFG.backoffMs / 1000}s ...`);
+        onPage?.(ids.length, true);
+        await sleep(CFG.backoffMs);
+        r = await getJson(CFG.listUrl(me.secUid, cursor));
+      }
+      if (!r.json) { if (stopFlag) break; throw new Error(`Liste: TikTok antwortet nicht mehr (HTTP ${r.status}). Spaeter erneut versuchen.`); }
       const items = r.json.itemList || [];
       for (const it of items) ids.push({ id: it.id, desc: (it.desc || '').slice(0, 60), author: it.author?.uniqueId });
       onPage?.(ids.length);
@@ -85,7 +92,7 @@
     stopFlag = false; setBusy(true);
     setStatus('Zaehle Reposts ...');
     try {
-    const ids = await listAll(me, (n) => setStatus(`Zaehle Reposts ... ${n}`));
+    const ids = await listAll(me, (n, waiting) => setStatus(`Zaehle Reposts ... ${n}${waiting ? ' (TikTok bremst, warte kurz)' : ''}`));
     lastCount = ids.length;
     setStatus(`@${me.uniqueId}: ${ids.length} Reposts ${stopFlag ? 'bisher gezaehlt (gestoppt)' : 'gefunden'}.`);
     return ids;

@@ -6,13 +6,14 @@ const assert = require('assert');
 
 const src = fs.readFileSync(path.join(__dirname, '..', 'inject', 'unrepost.js'), 'utf8');
 
-function makeEnv({ items = 50, failId = null, rateLimitOnce = false } = {}) {
+function makeEnv({ items = 50, failId = null, rateLimitOnce = false, listLimitAtPage = -1 } = {}) {
   let store = Array.from({ length: items }, (_, i) => ({ id: String(1000 + i), desc: 'v' + i, author: { uniqueId: 'a' + i } }));
-  let deletes = 0, limited = false;
+  let deletes = 0, limited = false, listCalls = 0, listLimited = false;
   const fetch = async (url, opts = {}) => {
     const u = new URL(url, 'https://www.tiktok.com');
     const json = (o, status = 200) => ({ status, text: async () => JSON.stringify(o) });
     if (u.pathname === '/api/repost/item_list/') {
+      if (listCalls++ === listLimitAtPage && !listLimited) { listLimited = true; return { status: 200, text: async () => '' }; }
       const cursor = Number(u.searchParams.get('cursor'));
       const page = store.slice(cursor, cursor + 8);   // TikTok liefert 8 statt 30
       return json({ itemList: page, hasMore: cursor + 8 < store.length, cursor: String(cursor + 8), statusCode: 0 });
@@ -66,4 +67,10 @@ function makeEnv({ items = 50, failId = null, rateLimitOnce = false } = {}) {
   const ids = await e.api.count();
   assert.strictEqual(ids.length, 37);
   console.log('ok  Zaehlen: 37');
+
+  // 5) Leere Antwort mitten im Zaehlen (TikTok-Rate-Limit nach ~350 Seiten) -> warten, weiterzaehlen
+  e = makeEnv({ items: 60, listLimitAtPage: 3 });
+  const ids2 = await e.api.count();
+  assert.strictEqual(ids2.length, 60);
+  console.log('ok  Zaehlen uebersteht leere Antwort (Rate-Limit)');
 })().catch((err) => { console.error('FEHLER', err); process.exit(1); });
