@@ -42,7 +42,7 @@ function makeEnv({ items = 50, failId = null, rateLimitOnce = false, listLimitAt
   const ctx = { window, document, fetch, confirm: () => true, setInterval() {}, setTimeout, console };
   new Function(...Object.keys(ctx), src)(...Object.values(ctx));
   const api = window.unrepost;
-  Object.assign(api.cfg, { delayMin: 0, delayMax: 1, backoffMs: 5, turboPagePauseMs: 0 });
+  Object.assign(api.cfg, { delayMin: 0, delayMax: 1, backoffMs: 5, maxBackoffMs: 20, turboPagePauseMs: 0 });
   return { api, state: () => ({ left: store.length, deletes }), maxInFlight: () => maxInFlight };
 }
 
@@ -91,4 +91,10 @@ function makeEnv({ items = 50, failId = null, rateLimitOnce = false, listLimitAt
   assert.deepStrictEqual(e.state(), { left: 0, deletes: 12 });
   assert.strictEqual(e.maxInFlight(), 1);
   console.log('ok  Normal: eine Loeschung zur Zeit');
+
+  // 8) Drosselung beim Loeschlauf (Liste leer) -> warten, dann automatisch weiter
+  e = makeEnv({ items: 16, listLimitAtPage: 0 });
+  await e.api.removeAll();
+  assert.deepStrictEqual(e.state(), { left: 0, deletes: 16 });
+  console.log('ok  Loeschlauf wartet Drosselung ab und macht weiter');
 })().catch((err) => { console.error('FEHLER', err); process.exit(1); });

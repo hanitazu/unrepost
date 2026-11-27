@@ -14,7 +14,8 @@
     deleteUrl: (itemId) => `/tiktok/v1/upvote/delete?aid=1988&item_id=${itemId}`,
     delayMin: 900,      // ms zwischen zwei Loeschungen (zufaellig zwischen min und max)
     delayMax: 1800,
-    backoffMs: 30000,   // Pause bei Rate-Limit
+    backoffMs: 30000,   // erste Pause bei Rate-Limit, verdoppelt sich ...
+    maxBackoffMs: 300000, // ... bis max. 5 min
     maxRetries: 6,
     turbo: true,        // parallel loeschen (wie die schnellen Bezahl-Tools)
     concurrency: 8,     // gleichzeitige Loesch-Anfragen im Turbo-Modus (eine TikTok-Seite = ~8)
@@ -117,9 +118,20 @@
     try {
       // Immer wieder die erste Seite holen und abarbeiten: beim Loeschen verschiebt sich die
       // Paginierung, so bleibt nichts liegen und es gibt keine lange Vorab-Liste.
+      let wait = CFG.backoffMs;
       while (!stopFlag) {
         const r = await getJson(CFG.listUrl(me.secUid, 0));
-        if (!r.json) { log(`Liste leer/blockiert (HTTP ${r.status}), warte ${CFG.backoffMs / 1000}s`); await sleep(CFG.backoffMs); continue; }
+        if (!r.json) {
+          // TikTok drosselt (leere Antworten auf alle /api/-Abfragen). Wachsende Pause, damit
+          // staendiges Nachfragen die Sperre nicht verlaengert; laeuft danach automatisch weiter.
+          const until = new Date(Date.now() + wait).toLocaleTimeString();
+          log(`TikTok drosselt gerade (leere Antwort). Naechster Versuch um ${until}.`);
+          setStatus(`Entfernt: ${done}   Warte auf TikTok (Drosselung) bis ${until} ...`);
+          await sleep(wait);
+          wait = Math.min(wait * 2, CFG.maxBackoffMs);
+          continue;
+        }
+        wait = CFG.backoffMs;
         const page = (r.json.itemList || []).filter((it) => !failedIds.has(it.id));
         if (!page.length) break;                       // nichts mehr da (ausser dauerhaft fehlgeschlagenen)
         // Turbo: alle Eintraege der Seite gleichzeitig (Pool mit CFG.concurrency Workern),
