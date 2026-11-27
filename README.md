@@ -6,11 +6,22 @@ Entfernt **alle eigenen TikTok-Reposts auf einmal**. Kostenlos, lokal, Rust/Taur
 1. `target\release\bundle\nsis\unrepost_0.1.0_x64-setup.exe` installieren (oder direkt `target\release\unrepost.exe` starten).
 2. Im Fenster ganz normal bei TikTok anmelden. Die Anmeldung bleibt gespeichert.
 3. Unten rechts im Panel:
-   - **Zaehlen**: zaehlt alle Reposts (nur lesen, dauert bei tausenden ein paar Minuten).
-   - **Alle Reposts entfernen**: fragt einmal nach und entfernt dann einen nach dem anderen.
-   - **Stopp**: haelt nach dem aktuellen Eintrag an. Erneut starten macht dort weiter.
+   - **Status**: eine einzige schnelle Abfrage. Sagt, ob die Liste gerade laedt oder TikTok drosselt.
+   - **Alle Reposts entfernen**: fragt einmal nach und raeumt dann auf.
+   - **Turbo**: an = parallel (schnell, Standard); aus = einer nach dem anderen (schonend).
+   - **Stopp**: haelt an. Erneut starten macht dort weiter (bereits Entferntes wird nicht erneut angefasst).
 
-Tempo: ca. 0,9-1,8 s pro Repost (ca. 2.000 pro Stunde). Bei Rate-Limit pausiert die App 60 s automatisch.
+## Tempo und TikToks Drosselung (wichtig)
+Der Engpass ist **nicht** das Loeschen, sondern das **Auflisten**: TikTok gibt die eigene
+Repost-/Video-Liste nur in Haeppchen von ~8 Eintraegen pro Abfrage heraus und drosselt diesen
+Endpunkt nach zu vielen Abrufen (dann kommen leere Antworten; der For-You-Feed laeuft dabei weiter).
+Das betrifft **jedes** Tool gleichermassen, auch die Bezahl-Apps - es gibt keinen legitimen Weg daran vorbei.
+Deshalb:
+- **Kein Vorab-Zaehlen** (das verbrennt nur Listen-Budget und loest die Sperre aus).
+- Entfernt wird **direkt**, und die Liste wird nur so oft abgefragt wie noetig.
+- **Adaptives Tempo**: bei Drosselung wird automatisch langsamer (bis 2x) und danach wieder schneller (bis 8x).
+- Bei leerer (gedrosselter) Antwort wartet die App mit wachsender Pause (30 s -> 5 min) und macht dann allein weiter.
+- Wird dabei ausgeloest, sollte man TikTok waehrenddessen sonst nirgends benutzen.
 
 ## Wie es funktioniert
 - Tauri-Fenster laedt `https://www.tiktok.com/` und spielt `inject/unrepost.js` als Initialisierungsskript ein.

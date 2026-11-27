@@ -18,8 +18,12 @@
     maxBackoffMs: 300000, // ... bis max. 5 min
     maxRetries: 6,
     turbo: true,        // parallel loeschen (wie die schnellen Bezahl-Tools)
-    concurrency: 8,     // gleichzeitige Loesch-Anfragen im Turbo-Modus (eine TikTok-Seite = ~8)
+    concurrency: 8,     // Start-Tempo: gleichzeitige Loeschungen (eine TikTok-Seite = ~8)
+    minConcurrency: 2,  // so weit drosselt sich die App bei Rate-Limits herunter
+    maxCooldownMs: 3000,// max. zusaetzliche Pause pro Loeschung bei Drosselung
     turboPagePauseMs: 150,
+    consistencyWaitMs: 4000, // Warten, wenn die Liste noch geloeschte Eintraege zeigt
+    maxStalls: 4,       // so oft, dann gilt die Liste als leer
   };
 
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -72,20 +76,24 @@
   }
 
   // ---- Einen Repost entfernen -----------------------------------------------
+  // Liefert {ok, rate}: rate=true, wenn es (auch) an einer Drosselung lag -> fuer adaptives Tempo.
   async function unrepost(id) {
+    let sawRate = false;
     for (let attempt = 0; attempt <= CFG.maxRetries; attempt++) {
       const r = await getJson(CFG.deleteUrl(id), { method: 'POST' });
       const code = r.json?.status_code;
       // Antwort bei Erfolg: {"delete_result":{"delete_video_status":1,...},"status_code":0?}
-      if (r.json?.delete_result?.delete_video_status === 1 || (code === 0 && r.status === 200)) return true;
+      if (r.json?.delete_result?.delete_video_status === 1 || (code === 0 && r.status === 200)) return { ok: true, rate: sawRate };
       const rateLimited = r.status === 429 || !r.json || code === 10000 || code === 2484;
+      if (rateLimited) sawRate = true;
       log(`  ${id}: Fehler (HTTP ${r.status}, status_code=${code ?? '-'} ${r.json?.status_msg ?? ''})`);
-      if (!rateLimited || attempt === CFG.maxRetries) return false;
-      log(`  Rate-Limit? Warte ${CFG.backoffMs / 1000}s ...`);
-      await sleep(CFG.backoffMs);
-      if (stopFlag) return false;
+      if (!rateLimited || attempt === CFG.maxRetries) return { ok: false, rate: rateLimited };
+      const w = CFG.backoffMs * 2 ** attempt;
+      log(`  Drosselung bei Loeschung, warte ${Math.round(w / 1000)}s ...`);
+      await sleep(w);
+      if (stopFlag) return { ok: false, rate: true };
     }
-    return false;
+    return { ok: false, rate: sawRate };
   }
 
   // ---- Ablauf ---------------------------------------------------------------
@@ -112,51 +120,75 @@
     }
     running = true; stopFlag = false; setBusy(true);
     let done = 0, failed = 0;
-    const failedIds = new Set();
-    const total = 0;   // keine Vorab-Zahl (wuerde nur Listen-Budget verbrennen); Fortschritt live
+    const doneIds = new Set();      // erfolgreich entfernt -> nie erneut anfassen
+    const failedIds = new Set();    // dauerhaft fehlgeschlagen -> ueberspringen
     const t0 = Date.now();
+    // Adaptives Tempo: startet bei den CFG-Werten und passt sich TikToks Drosselung an.
+    let conc = CFG.turbo ? CFG.concurrency : 1;
+    let cooldown = 0;               // zusaetzliche Pause pro Loeschung (ms), waechst bei Drosselung
+    const fmt = () => {
+      const secs = (Date.now() - t0) / 1000;
+      return `Entfernt: ${done}   Fehler: ${failed}   ${(done / Math.max(secs, 0.1)).toFixed(1)}/s   Tempo: ${conc}x`;
+    };
     try {
       // Immer wieder die erste Seite holen und abarbeiten: beim Loeschen verschiebt sich die
       // Paginierung, so bleibt nichts liegen und es gibt keine lange Vorab-Liste.
-      let wait = CFG.backoffMs;
+      let wait = CFG.backoffMs;     // fuer leere (gedrosselte) Listen-Antworten
+      let stalls = 0;               // Liste liefert nur schon-erledigte Eintraege (Verzoegerung)
       while (!stopFlag) {
         const r = await getJson(CFG.listUrl(me.secUid, 0));
         if (!r.json) {
-          // TikTok drosselt (leere Antworten auf alle /api/-Abfragen). Wachsende Pause, damit
-          // staendiges Nachfragen die Sperre nicht verlaengert; laeuft danach automatisch weiter.
           const until = new Date(Date.now() + wait).toLocaleTimeString();
-          log(`TikTok drosselt gerade (leere Antwort). Naechster Versuch um ${until}.`);
-          setStatus(`Entfernt: ${done}   Warte auf TikTok (Drosselung) bis ${until} ...`);
+          log(`TikTok drosselt die Liste (leere Antwort). Naechster Versuch um ${until}.`);
+          setStatus(`${fmt()}   Warte auf TikTok bis ${until} ...`);
           await sleep(wait);
           wait = Math.min(wait * 2, CFG.maxBackoffMs);
           continue;
         }
         wait = CFG.backoffMs;
-        const page = (r.json.itemList || []).filter((it) => !failedIds.has(it.id));
-        if (!page.length) break;                       // nichts mehr da (ausser dauerhaft fehlgeschlagenen)
-        // Das Auflisten ist die knappe Ressource (TikTok drosselt genau diesen Endpunkt nach
-        // zu vielen Abrufen). Jede Liste wird daher voll abgearbeitet, bevor neu gelistet wird.
-        // Turbo: alle Eintraege der Seite gleichzeitig (Pool mit CFG.concurrency Workern),
-        // Normal: einer nach dem anderen mit zufaelliger Pause.
-        const workers = CFG.turbo ? CFG.concurrency : 1;
-        let next = 0;
+        const raw = r.json.itemList || [];
+        if (!raw.length && !r.json.hasMore) break;                 // echt leer -> fertig
+        const page = raw.filter((it) => !doneIds.has(it.id) && !failedIds.has(it.id));
+        if (!page.length) {
+          // Liste zeigt nur schon erledigte/fehlgeschlagene Eintraege: TikTok hinkt beim
+          // Aktualisieren hinterher. Kurz warten und erneut; nach einigen Versuchen sind wir fertig.
+          if (++stalls >= CFG.maxStalls) break;
+          log(`Liste noch nicht aktualisiert, warte ${CFG.consistencyWaitMs / 1000}s ...`);
+          await sleep(CFG.consistencyWaitMs);
+          continue;
+        }
+        stalls = 0;
+
+        // Seite abarbeiten: conc Worker gleichzeitig (adaptiv), jeweils mit optionalem Cooldown.
+        let next = 0, pageRate = 0;
         const worker = async () => {
           while (next < page.length && !stopFlag) {
             const it = page[next++];
-            const ok = await unrepost(it.id);
-            if (ok) done++; else { failed++; failedIds.add(it.id); }
+            const { ok, rate } = await unrepost(it.id);
+            if (ok) { done++; doneIds.add(it.id); } else { failed++; failedIds.add(it.id); }
+            if (rate) pageRate++;
             log(`${ok ? '✓' : '✗'} ${it.author?.uniqueId ? '@' + it.author.uniqueId + ': ' : ''}${(it.desc || it.id).slice(0, 60)}`);
-            const secs = (Date.now() - t0) / 1000;
-            setStatus(`Entfernt: ${done}${total ? ' / ' + total : ''}   Fehler: ${failed}   (${(done / Math.max(secs, 0.1)).toFixed(1)}/s)`);
-            setProgress(done, total || done + 8);
-            if (!CFG.turbo) await sleep(jitter());
+            setStatus(fmt());
+            setProgress(done, done + raw.length);   // grober Live-Balken (keine Vorab-Zahl)
+            const pause = CFG.turbo ? cooldown : jitter();
+            if (pause) await sleep(pause);
           }
         };
-        await Promise.all(Array.from({ length: workers }, worker));
+        await Promise.all(Array.from({ length: conc }, worker));
+
+        // Adaptiv nachregeln: bei Drosselung langsamer, bei sauberer Seite wieder schneller.
+        if (pageRate > 0) {
+          conc = Math.max(CFG.minConcurrency, Math.floor(conc / 2));
+          cooldown = Math.min(CFG.maxCooldownMs, cooldown * 2 + 400);
+          log(`Drosselung erkannt -> langsamer (Tempo ${conc}x, Pause ${cooldown}ms).`);
+        } else if (CFG.turbo) {
+          cooldown = Math.max(0, cooldown - 150);
+          if (cooldown === 0) conc = Math.min(CFG.concurrency, conc + 1);
+        }
         if (CFG.turbo) await sleep(CFG.turboPagePauseMs);
-        if (failed >= 25 && done === 0) { log('Zu viele Fehler am Stueck, breche ab.'); break; }
+        if (failed >= 40 && done === 0) { log('Zu viele Fehler am Stueck, breche ab.'); break; }
       }
-      setStatus(stopFlag ? `Gestoppt. Entfernt: ${done}, Fehler: ${failed}` : `Fertig. Entfernt: ${done}, Fehler: ${failed}`);
+      setStatus(`${stopFlag ? 'Gestoppt' : 'Fertig'}. ${fmt()}`);
     } catch (e) {
       setStatus('Fehler: ' + e.message); log(String(e.stack || e));
     } finally {

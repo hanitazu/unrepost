@@ -6,17 +6,22 @@ const assert = require('assert');
 
 const src = fs.readFileSync(path.join(__dirname, '..', 'inject', 'unrepost.js'), 'utf8');
 
-function makeEnv({ items = 50, failId = null, rateLimitOnce = false, listLimitAtPage = -1 } = {}) {
+function makeEnv({ items = 50, failId = null, rateLimitOnce = false, listLimitAtPage = -1,
+                  deleteRateHits = 0, ghostFetches = 0 } = {}) {
   let store = Array.from({ length: items }, (_, i) => ({ id: String(1000 + i), desc: 'v' + i, author: { uniqueId: 'a' + i } }));
-  let deletes = 0, limited = false, listCalls = 0, listLimited = false, inFlight = 0, maxInFlight = 0;
+  let deletes = 0, deleteCalls = 0, doubleDeletes = 0, limited = false, listCalls = 0, listLimited = false, inFlight = 0, maxInFlight = 0;
+  let ghosts = [];   // {item, expire}: schon geloescht, von TikTok aber noch kurz gelistet
   const fetch = async (url, opts = {}) => {
     const u = new URL(url, 'https://www.tiktok.com');
     const json = (o, status = 200) => ({ status, text: async () => JSON.stringify(o) });
     if (u.pathname === '/api/repost/item_list/') {
-      if (listCalls++ === listLimitAtPage && !listLimited) { listLimited = true; return { status: 200, text: async () => '' }; }
+      const call = listCalls++;
+      if (call === listLimitAtPage && !listLimited) { listLimited = true; return { status: 200, text: async () => '' }; }
+      ghosts = ghosts.filter((g) => g.expire > call);
+      const items = [...ghosts.map((g) => g.item), ...store];   // Geister vorneweg (TikTok-Verzoegerung)
       const cursor = Number(u.searchParams.get('cursor'));
-      const page = store.slice(cursor, cursor + 8);   // TikTok liefert 8 statt 30
-      return json({ itemList: page, hasMore: cursor + 8 < store.length, cursor: String(cursor + 8), statusCode: 0 });
+      const page = items.slice(cursor, cursor + 8);
+      return json({ itemList: page, hasMore: cursor + 8 < items.length, cursor: String(cursor + 8), statusCode: 0 });
     }
     if (u.pathname === '/tiktok/v1/upvote/delete' && opts.method === 'POST') {
       const id = u.searchParams.get('item_id');
@@ -24,9 +29,13 @@ function makeEnv({ items = 50, failId = null, rateLimitOnce = false, listLimitAt
       await new Promise((r) => setTimeout(r, 5));   // Netzwerk-Latenz simulieren
       inFlight--;
       if (rateLimitOnce && !limited) { limited = true; return { status: 429, text: async () => '' }; }
+      if (deleteCalls++ < deleteRateHits) return { status: 429, text: async () => '' };  // erste K Loeschungen gedrosselt
       if (id === failId) return json({ status_code: 8, status_msg: 'nope' });
+      const item = store.find((x) => x.id === id);
+      if (!item) { doubleDeletes++; return json({ status_code: 8, status_msg: 'schon weg' }); }  // Doppel-Loeschung!
       deletes++;
       store = store.filter((x) => x.id !== id);
+      if (ghostFetches > 0) ghosts.push({ item, expire: listCalls + ghostFetches });   // noch N Fetches sichtbar
       return json({ delete_result: { delete_video_status: 1, sync_delete_video: true }, extra: {} });
     }
     throw new Error('unerwartete URL ' + url);
@@ -42,8 +51,8 @@ function makeEnv({ items = 50, failId = null, rateLimitOnce = false, listLimitAt
   const ctx = { window, document, fetch, confirm: () => true, setInterval() {}, setTimeout, console };
   new Function(...Object.keys(ctx), src)(...Object.values(ctx));
   const api = window.unrepost;
-  Object.assign(api.cfg, { delayMin: 0, delayMax: 1, backoffMs: 5, maxBackoffMs: 20, turboPagePauseMs: 0 });
-  return { api, state: () => ({ left: store.length, deletes }), maxInFlight: () => maxInFlight };
+  Object.assign(api.cfg, { delayMin: 0, delayMax: 1, backoffMs: 5, maxBackoffMs: 20, turboPagePauseMs: 0, consistencyWaitMs: 2, maxStalls: 4 });
+  return { api, state: () => ({ left: store.length, deletes }), maxInFlight: () => maxInFlight, doubleDeletes: () => doubleDeletes };
 }
 
 (async () => {
@@ -97,4 +106,18 @@ function makeEnv({ items = 50, failId = null, rateLimitOnce = false, listLimitAt
   await e.api.removeAll();
   assert.deepStrictEqual(e.state(), { left: 0, deletes: 16 });
   console.log('ok  Loeschlauf wartet Drosselung ab und macht weiter');
+
+  // 9) Geloeschte Eintraege bleiben noch 2 Abrufe sichtbar (TikTok hinkt nach)
+  //    -> jeder nur EINMAL geloescht, keine Doppel-Loeschung, sauberes Ende
+  e = makeEnv({ items: 24, ghostFetches: 2 });
+  await e.api.removeAll();
+  assert.deepStrictEqual(e.state(), { left: 0, deletes: 24 });
+  assert.strictEqual(e.doubleDeletes(), 0);
+  console.log('ok  Nachhinkende Liste: jeder genau einmal, kein Doppel-Loeschen');
+
+  // 10) Erste 20 Loeschungen gedrosselt (429) -> Wiederholung + adaptives Tempo, am Ende alles weg
+  e = makeEnv({ items: 30, deleteRateHits: 20 });
+  await e.api.removeAll();
+  assert.deepStrictEqual(e.state(), { left: 0, deletes: 30 });
+  console.log('ok  Loesch-Drosselung: Wiederholung bis alles entfernt');
 })().catch((err) => { console.error('FEHLER', err); process.exit(1); });
