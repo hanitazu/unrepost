@@ -22,8 +22,8 @@
     minConcurrency: 2,  // so weit drosselt sich die App bei Rate-Limits herunter
     maxCooldownMs: 3000,// max. zusaetzliche Pause pro Loeschung bei Drosselung
     turboPagePauseMs: 150,
-    consistencyWaitMs: 4000, // Warten, wenn die Liste noch geloeschte Eintraege zeigt
-    maxStalls: 4,       // so oft, dann gilt die Liste als leer
+    maxRefetchPerCursor: 60, // so oft denselben Listen-Cursor erneut, solange frische Eintraege nachruecken
+    maxSweeps: 100,     // Sicherheitsgrenze fuer komplette Durchlaeufe
   };
 
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -130,62 +130,74 @@
       const secs = (Date.now() - t0) / 1000;
       return `Entfernt: ${done}   Fehler: ${failed}   ${(done / Math.max(secs, 0.1)).toFixed(1)}/s   Tempo: ${conc}x`;
     };
-    try {
-      // Immer wieder die erste Seite holen und abarbeiten: beim Loeschen verschiebt sich die
-      // Paginierung, so bleibt nichts liegen und es gibt keine lange Vorab-Liste.
-      let wait = CFG.backoffMs;     // fuer leere (gedrosselte) Listen-Antworten
-      let stalls = 0;               // Liste liefert nur schon-erledigte Eintraege (Verzoegerung)
+    // Liste holen; bei Drosselung (leere Antwort) mit wachsender Pause warten und weiterprobieren.
+    const getList = async (cursor) => {
+      let wait = CFG.backoffMs;
       while (!stopFlag) {
-        const r = await getJson(CFG.listUrl(me.secUid, 0));
-        if (!r.json) {
-          const until = new Date(Date.now() + wait).toLocaleTimeString();
-          log(`TikTok drosselt die Liste (leere Antwort). Naechster Versuch um ${until}.`);
-          setStatus(`${fmt()}   Warte auf TikTok bis ${until} ...`);
-          await sleep(wait);
-          wait = Math.min(wait * 2, CFG.maxBackoffMs);
-          continue;
-        }
-        wait = CFG.backoffMs;
-        const raw = r.json.itemList || [];
-        if (!raw.length && !r.json.hasMore) break;                 // echt leer -> fertig
-        const page = raw.filter((it) => !doneIds.has(it.id) && !failedIds.has(it.id));
-        if (!page.length) {
-          // Liste zeigt nur schon erledigte/fehlgeschlagene Eintraege: TikTok hinkt beim
-          // Aktualisieren hinterher. Kurz warten und erneut; nach einigen Versuchen sind wir fertig.
-          if (++stalls >= CFG.maxStalls) break;
-          log(`Liste noch nicht aktualisiert, warte ${CFG.consistencyWaitMs / 1000}s ...`);
-          await sleep(CFG.consistencyWaitMs);
-          continue;
-        }
-        stalls = 0;
+        const r = await getJson(CFG.listUrl(me.secUid, cursor));
+        if (r.json) return r.json;
+        const until = new Date(Date.now() + wait).toLocaleTimeString();
+        log(`TikTok drosselt die Liste. Naechster Versuch um ${until}.`);
+        setStatus(`${fmt()}   Warte auf TikTok bis ${until} ...`);
+        await sleep(wait);
+        wait = Math.min(wait * 2, CFG.maxBackoffMs);
+      }
+      return null;
+    };
 
-        // Seite abarbeiten: conc Worker gleichzeitig (adaptiv), jeweils mit optionalem Cooldown.
-        let next = 0, pageRate = 0;
-        const worker = async () => {
-          while (next < page.length && !stopFlag) {
-            const it = page[next++];
-            const { ok, rate } = await unrepost(it.id);
-            if (ok) { done++; doneIds.add(it.id); } else { failed++; failedIds.add(it.id); }
-            if (rate) pageRate++;
-            log(`${ok ? '✓' : '✗'} ${it.author?.uniqueId ? '@' + it.author.uniqueId + ': ' : ''}${(it.desc || it.id).slice(0, 60)}`);
-            setStatus(fmt());
-            setProgress(done, done + raw.length);   // grober Live-Balken (keine Vorab-Zahl)
-            const pause = CFG.turbo ? cooldown : jitter();
-            if (pause) await sleep(pause);
-          }
-        };
-        await Promise.all(Array.from({ length: conc }, worker));
-
-        // Adaptiv nachregeln: bei Drosselung langsamer, bei sauberer Seite wieder schneller.
-        if (pageRate > 0) {
-          conc = Math.max(CFG.minConcurrency, Math.floor(conc / 2));
-          cooldown = Math.min(CFG.maxCooldownMs, cooldown * 2 + 400);
-          log(`Drosselung erkannt -> langsamer (Tempo ${conc}x, Pause ${cooldown}ms).`);
-        } else if (CFG.turbo) {
-          cooldown = Math.max(0, cooldown - 150);
-          if (cooldown === 0) conc = Math.min(CFG.concurrency, conc + 1);
+    // Eine Seite loeschen: conc Worker gleichzeitig (adaptiv), jeweils mit optionalem Cooldown.
+    const deletePage = async (page) => {
+      let next = 0, pageRate = 0;
+      const worker = async () => {
+        while (next < page.length && !stopFlag) {
+          const it = page[next++];
+          const { ok, rate } = await unrepost(it.id);
+          if (ok) { done++; doneIds.add(it.id); } else { failed++; failedIds.add(it.id); }
+          if (rate) pageRate++;
+          log(`${ok ? '✓' : '✗'} ${it.author?.uniqueId ? '@' + it.author.uniqueId + ': ' : ''}${(it.desc || it.id).slice(0, 60)}`);
+          setStatus(fmt());
+          const pause = CFG.turbo ? cooldown : jitter();
+          if (pause) await sleep(pause);
         }
-        if (CFG.turbo) await sleep(CFG.turboPagePauseMs);
+      };
+      await Promise.all(Array.from({ length: conc }, worker));
+      // Adaptiv nachregeln: bei Drosselung langsamer, bei sauberer Seite wieder schneller.
+      if (pageRate > 0) {
+        conc = Math.max(CFG.minConcurrency, Math.floor(conc / 2));
+        cooldown = Math.min(CFG.maxCooldownMs, cooldown * 2 + 400);
+        log(`Drosselung erkannt -> langsamer (Tempo ${conc}x, Pause ${cooldown}ms).`);
+      } else if (CFG.turbo) {
+        cooldown = Math.max(0, cooldown - 150);
+        if (cooldown === 0) conc = Math.min(CFG.concurrency, conc + 1);
+      }
+    };
+
+    try {
+      // Vollstaendige Durchlaeufe: durch die GANZE Liste blaettern und loeschen. TikToks Liste
+      // hinkt nach dem Loeschen nach (zeigt an Position 0 noch geloeschte Eintraege), deshalb
+      // reicht Position 0 allein nicht - wir blaettern vorwaerts an den Geistern vorbei.
+      // Pro Cursor wird wiederholt, solange dort frische Eintraege nachruecken; danach weiter.
+      // Ein kompletter Durchlauf ohne einen einzigen frischen Eintrag = fertig.
+      let sweeps = 0;
+      while (!stopFlag) {
+        let cursor = 0, freshThisSweep = 0;
+        while (!stopFlag) {
+          let refetch = 0, hadFresh = false, json;
+          do {
+            json = await getList(cursor);
+            if (!json) break;                       // gestoppt
+            const page = (json.itemList || []).filter((it) => !doneIds.has(it.id) && !failedIds.has(it.id));
+            hadFresh = page.length > 0;
+            if (hadFresh) { freshThisSweep += page.length; await deletePage(page); }
+            setProgress(done, done + 8);            // grober Live-Balken (keine Vorab-Zahl)
+          } while (hadFresh && ++refetch < CFG.maxRefetchPerCursor && !stopFlag);
+          if (!json || !json.hasMore) break;        // Ende der Liste -> Durchlauf fertig
+          cursor = json.cursor;
+          if (CFG.turbo) await sleep(CFG.turboPagePauseMs);
+        }
+        if (freshThisSweep === 0) break;            // nichts Frisches mehr gefunden -> fertig
+        if (++sweeps > CFG.maxSweeps) { log('Maximale Durchlaeufe erreicht.'); break; }
+        log(`Durchlauf ${sweeps}: ${done} entfernt, naechster Durchlauf ...`);
         if (failed >= 40 && done === 0) { log('Zu viele Fehler am Stueck, breche ab.'); break; }
       }
       setStatus(`${stopFlag ? 'Gestoppt' : 'Fertig'}. ${fmt()}`);
