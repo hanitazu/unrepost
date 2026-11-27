@@ -8,7 +8,7 @@ const src = fs.readFileSync(path.join(__dirname, '..', 'inject', 'unrepost.js'),
 
 function makeEnv({ items = 50, failId = null, rateLimitOnce = false, listLimitAtPage = -1 } = {}) {
   let store = Array.from({ length: items }, (_, i) => ({ id: String(1000 + i), desc: 'v' + i, author: { uniqueId: 'a' + i } }));
-  let deletes = 0, limited = false, listCalls = 0, listLimited = false;
+  let deletes = 0, limited = false, listCalls = 0, listLimited = false, inFlight = 0, maxInFlight = 0;
   const fetch = async (url, opts = {}) => {
     const u = new URL(url, 'https://www.tiktok.com');
     const json = (o, status = 200) => ({ status, text: async () => JSON.stringify(o) });
@@ -20,6 +20,9 @@ function makeEnv({ items = 50, failId = null, rateLimitOnce = false, listLimitAt
     }
     if (u.pathname === '/tiktok/v1/upvote/delete' && opts.method === 'POST') {
       const id = u.searchParams.get('item_id');
+      inFlight++; maxInFlight = Math.max(maxInFlight, inFlight);
+      await new Promise((r) => setTimeout(r, 5));   // Netzwerk-Latenz simulieren
+      inFlight--;
       if (rateLimitOnce && !limited) { limited = true; return { status: 429, text: async () => '' }; }
       if (id === failId) return json({ status_code: 8, status_msg: 'nope' });
       deletes++;
@@ -39,8 +42,8 @@ function makeEnv({ items = 50, failId = null, rateLimitOnce = false, listLimitAt
   const ctx = { window, document, fetch, confirm: () => true, setInterval() {}, setTimeout, console };
   new Function(...Object.keys(ctx), src)(...Object.values(ctx));
   const api = window.unrepost;
-  Object.assign(api.cfg, { delayMin: 0, delayMax: 1, backoffMs: 5 });
-  return { api, state: () => ({ left: store.length, deletes }) };
+  Object.assign(api.cfg, { delayMin: 0, delayMax: 1, backoffMs: 5, turboPagePauseMs: 0 });
+  return { api, state: () => ({ left: store.length, deletes }), maxInFlight: () => maxInFlight };
 }
 
 (async () => {
@@ -73,4 +76,19 @@ function makeEnv({ items = 50, failId = null, rateLimitOnce = false, listLimitAt
   const ids2 = await e.api.count();
   assert.strictEqual(ids2.length, 60);
   console.log('ok  Zaehlen uebersteht leere Antwort (Rate-Limit)');
+
+  // 6) Turbo: Eintraege einer Seite laufen parallel (8 gleichzeitig)
+  e = makeEnv({ items: 40 });
+  await e.api.removeAll();
+  assert.deepStrictEqual(e.state(), { left: 0, deletes: 40 });
+  assert.strictEqual(e.maxInFlight(), 8);
+  console.log('ok  Turbo: 8 Loeschungen gleichzeitig');
+
+  // 7) Normalmodus: strikt nacheinander
+  e = makeEnv({ items: 12 });
+  e.api.cfg.turbo = false;
+  await e.api.removeAll();
+  assert.deepStrictEqual(e.state(), { left: 0, deletes: 12 });
+  assert.strictEqual(e.maxInFlight(), 1);
+  console.log('ok  Normal: eine Loeschung zur Zeit');
 })().catch((err) => { console.error('FEHLER', err); process.exit(1); });

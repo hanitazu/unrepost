@@ -14,8 +14,11 @@
     deleteUrl: (itemId) => `/tiktok/v1/upvote/delete?aid=1988&item_id=${itemId}`,
     delayMin: 900,      // ms zwischen zwei Loeschungen (zufaellig zwischen min und max)
     delayMax: 1800,
-    backoffMs: 60000,   // Pause bei Rate-Limit
-    maxRetries: 4,
+    backoffMs: 30000,   // Pause bei Rate-Limit
+    maxRetries: 6,
+    turbo: true,        // parallel loeschen (wie die schnellen Bezahl-Tools)
+    concurrency: 8,     // gleichzeitige Loesch-Anfragen im Turbo-Modus (eine TikTok-Seite = ~8)
+    turboPagePauseMs: 150,
   };
 
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -110,6 +113,7 @@
     let done = 0, failed = 0;
     const failedIds = new Set();
     const total = lastCount;   // aus "Zaehlen", falls vorher gelaufen
+    const t0 = Date.now();
     try {
       // Immer wieder die erste Seite holen und abarbeiten: beim Loeschen verschiebt sich die
       // Paginierung, so bleibt nichts liegen und es gibt keine lange Vorab-Liste.
@@ -118,15 +122,24 @@
         if (!r.json) { log(`Liste leer/blockiert (HTTP ${r.status}), warte ${CFG.backoffMs / 1000}s`); await sleep(CFG.backoffMs); continue; }
         const page = (r.json.itemList || []).filter((it) => !failedIds.has(it.id));
         if (!page.length) break;                       // nichts mehr da (ausser dauerhaft fehlgeschlagenen)
-        for (const it of page) {
-          if (stopFlag) break;
-          const ok = await unrepost(it.id);
-          if (ok) done++; else { failed++; failedIds.add(it.id); }
-          log(`${ok ? '✓' : '✗'} ${it.author?.uniqueId ? '@' + it.author.uniqueId + ': ' : ''}${(it.desc || it.id).slice(0, 60)}`);
-          setStatus(`Entfernt: ${done}${total ? ' / ' + total : ''}   Fehler: ${failed}`);
-          setProgress(done, total || done + 8);
-          await sleep(jitter());
-        }
+        // Turbo: alle Eintraege der Seite gleichzeitig (Pool mit CFG.concurrency Workern),
+        // Normal: einer nach dem anderen mit zufaelliger Pause.
+        const workers = CFG.turbo ? CFG.concurrency : 1;
+        let next = 0;
+        const worker = async () => {
+          while (next < page.length && !stopFlag) {
+            const it = page[next++];
+            const ok = await unrepost(it.id);
+            if (ok) done++; else { failed++; failedIds.add(it.id); }
+            log(`${ok ? '✓' : '✗'} ${it.author?.uniqueId ? '@' + it.author.uniqueId + ': ' : ''}${(it.desc || it.id).slice(0, 60)}`);
+            const secs = (Date.now() - t0) / 1000;
+            setStatus(`Entfernt: ${done}${total ? ' / ' + total : ''}   Fehler: ${failed}   (${(done / Math.max(secs, 0.1)).toFixed(1)}/s)`);
+            setProgress(done, total || done + 8);
+            if (!CFG.turbo) await sleep(jitter());
+          }
+        };
+        await Promise.all(Array.from({ length: workers }, worker));
+        if (CFG.turbo) await sleep(CFG.turboPagePauseMs);
         if (failed >= 25 && done === 0) { log('Zu viele Fehler am Stueck, breche ab.'); break; }
       }
       setStatus(stopFlag ? `Gestoppt. Entfernt: ${done}, Fehler: ${failed}` : `Fertig. Entfernt: ${done}, Fehler: ${failed}`);
@@ -170,6 +183,9 @@
           <button data-a="run">Alle Reposts entfernen</button>
           <button class="sec" data-a="stop" disabled>Stopp</button>
         </div>
+        <label style="display:flex;gap:6px;align-items:center;margin:0 0 8px;color:#bbb">
+          <input type="checkbox" data-a="turbo" checked> Turbo (parallel, schnell)
+        </label>
         <div class="bar"><i></i></div>
         <div class="log"></div>
       </div>`;
@@ -178,6 +194,9 @@
     $btnCount = p.querySelector('[data-a=count]'); $btnRun = p.querySelector('[data-a=run]'); $btnStop = p.querySelector('[data-a=stop]');
     $btnCount.onclick = () => count().catch((e) => setStatus('Fehler: ' + e.message));
     $btnRun.onclick = () => removeAll();
+    const $turbo = p.querySelector('[data-a=turbo]');
+    $turbo.checked = CFG.turbo;
+    $turbo.onchange = () => { CFG.turbo = $turbo.checked; };
     $btnStop.onclick = () => { stopFlag = true; setStatus('Stoppe nach aktuellem Eintrag ...'); };
     p.querySelector('.min').onclick = () => { const b = p.querySelector('.body'); b.style.display = b.style.display === 'none' ? '' : 'none'; };
     const me = readMe();
