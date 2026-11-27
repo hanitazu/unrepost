@@ -26,7 +26,6 @@
   const jitter = () => CFG.delayMin + Math.random() * (CFG.delayMax - CFG.delayMin);
   let stopFlag = false;
   let running = false;
-  let lastCount = 0;
 
   // ---- Wer bin ich? ---------------------------------------------------------
   function readMe() {
@@ -90,17 +89,18 @@
   }
 
   // ---- Ablauf ---------------------------------------------------------------
-  async function count() {
+  // Schneller Status-Check: nur EINE Listen-Abfrage. Vollstaendiges Vorab-Zaehlen gibt es
+  // bewusst nicht mehr - das Auflisten ist die von TikTok gedrosselte Ressource, und tausende
+  // Abrufen nur fuer eine Zahl loesen genau die Sperre aus, ohne etwas zu entfernen.
+  async function check() {
     const me = readMe();
     if (!me) return setStatus('Bitte zuerst bei TikTok anmelden (danach Seite neu laden).');
-    stopFlag = false; setBusy(true);
-    setStatus('Zaehle Reposts ...');
-    try {
-    const ids = await listAll(me, (n, waiting) => setStatus(`Zaehle Reposts ... ${n}${waiting ? ' (TikTok bremst, warte kurz)' : ''}`));
-    lastCount = ids.length;
-    setStatus(`@${me.uniqueId}: ${ids.length} Reposts ${stopFlag ? 'bisher gezaehlt (gestoppt)' : 'gefunden'}.`);
-    return ids;
-    } finally { setBusy(false); }
+    setStatus('Pruefe ...');
+    const r = await getJson(CFG.listUrl(me.secUid, 0));
+    if (!r.json) return setStatus('TikTok drosselt gerade (leere Antwort). Spaeter erneut - oder einfach "Entfernen" starten, laeuft automatisch an.');
+    const n = (r.json.itemList || []).length;
+    if (!n && !r.json.hasMore) return setStatus(`@${me.uniqueId}: keine Reposts (mehr) da.`);
+    setStatus(`@${me.uniqueId}: Liste laedt (${n} auf erster Seite${r.json.hasMore ? ', mehr vorhanden' : ''}). "Entfernen" kann laufen.`);
   }
 
   async function removeAll() {
@@ -113,7 +113,7 @@
     running = true; stopFlag = false; setBusy(true);
     let done = 0, failed = 0;
     const failedIds = new Set();
-    const total = lastCount;   // aus "Zaehlen", falls vorher gelaufen
+    const total = 0;   // keine Vorab-Zahl (wuerde nur Listen-Budget verbrennen); Fortschritt live
     const t0 = Date.now();
     try {
       // Immer wieder die erste Seite holen und abarbeiten: beim Loeschen verschiebt sich die
@@ -134,6 +134,8 @@
         wait = CFG.backoffMs;
         const page = (r.json.itemList || []).filter((it) => !failedIds.has(it.id));
         if (!page.length) break;                       // nichts mehr da (ausser dauerhaft fehlgeschlagenen)
+        // Das Auflisten ist die knappe Ressource (TikTok drosselt genau diesen Endpunkt nach
+        // zu vielen Abrufen). Jede Liste wird daher voll abgearbeitet, bevor neu gelistet wird.
         // Turbo: alle Eintraege der Seite gleichzeitig (Pool mit CFG.concurrency Workern),
         // Normal: einer nach dem anderen mit zufaelliger Pause.
         const workers = CFG.turbo ? CFG.concurrency : 1;
@@ -191,7 +193,7 @@
       <div class="body">
         <div class="st">Bereit.</div>
         <div class="row">
-          <button class="sec" data-a="count">Zaehlen</button>
+          <button class="sec" data-a="count">Status</button>
           <button data-a="run">Alle Reposts entfernen</button>
           <button class="sec" data-a="stop" disabled>Stopp</button>
         </div>
@@ -204,7 +206,7 @@
     document.body.appendChild(p);
     $status = p.querySelector('.st'); $log = p.querySelector('.log'); $bar = p.querySelector('.bar i');
     $btnCount = p.querySelector('[data-a=count]'); $btnRun = p.querySelector('[data-a=run]'); $btnStop = p.querySelector('[data-a=stop]');
-    $btnCount.onclick = () => count().catch((e) => setStatus('Fehler: ' + e.message));
+    $btnCount.onclick = () => check().catch((e) => setStatus('Fehler: ' + e.message));
     $btnRun.onclick = () => removeAll();
     const $turbo = p.querySelector('[data-a=turbo]');
     $turbo.checked = CFG.turbo;
@@ -221,5 +223,5 @@
   setInterval(ensure, 1500);
 
   // Fuer Tests aus der Konsole
-  window.unrepost = { count, removeAll, listAll: () => listAll(readMe()), cfg: CFG };
+  window.unrepost = { check, removeAll, listAll: () => listAll(readMe()), cfg: CFG };
 })();

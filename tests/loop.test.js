@@ -65,17 +65,17 @@ function makeEnv({ items = 50, failId = null, rateLimitOnce = false, listLimitAt
   assert.deepStrictEqual(e.state(), { left: 0, deletes: 10 });
   console.log('ok  Rate-Limit abgewartet und fortgesetzt');
 
-  // 4) Zaehlen ueber alle Seiten
+  // 4) listAll ueber alle Seiten (intern von removeAll genutzt, auch im Status-Check)
   e = makeEnv({ items: 37 });
-  const ids = await e.api.count();
+  const ids = await e.api.listAll();
   assert.strictEqual(ids.length, 37);
-  console.log('ok  Zaehlen: 37');
+  console.log('ok  listAll: 37');
 
-  // 5) Leere Antwort mitten im Zaehlen (TikTok-Rate-Limit nach ~350 Seiten) -> warten, weiterzaehlen
+  // 5) Leere Antwort mitten im Auflisten (TikTok-Rate-Limit) -> warten, weiter
   e = makeEnv({ items: 60, listLimitAtPage: 3 });
-  const ids2 = await e.api.count();
+  const ids2 = await e.api.listAll();
   assert.strictEqual(ids2.length, 60);
-  console.log('ok  Zaehlen uebersteht leere Antwort (Rate-Limit)');
+  console.log('ok  listAll uebersteht leere Antwort (Rate-Limit)');
 
   // 6) Turbo: Eintraege einer Seite laufen parallel (8 gleichzeitig)
   e = makeEnv({ items: 40 });
